@@ -18,7 +18,7 @@
 #include <wee/weechat.hpp>
 
 #include <gcrypt.h>
-#include <regex.h>
+#include <ctre.hpp>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -81,59 +81,45 @@ const std::error_category &gcrypt_category() noexcept
 }
 std::error_code gcry_ec(gcry_error_t e) noexcept { return {static_cast<int>(e), gcrypt_category()}; }
 
-class regex_category_t final : public std::error_category {
-public:
-    const char *name() const noexcept override { return "regex"; }
-    std::string message(int ev) const override
-    {
-        std::string s(regerror(ev, nullptr, nullptr, 0), '\0');
-        regerror(ev, nullptr, s.data(), s.size());
-        if (!s.empty() && s.back() == '\0') s.pop_back();
-        return s;
-    }
-};
-const std::error_category &regex_category() noexcept
+/* ------------------------------------------------------------------ */
+/* Pattern matching (CTRE: compiled at compile time, no runtime state) */
+/* ------------------------------------------------------------------ */
+
+/* An md5sum anywhere in the message. */
+constexpr std::optional<std::string_view> find_md5(std::string_view s) noexcept
 {
-    static const regex_category_t c;
-    return c;
+    if (auto m = ctre::search<"[0-9A-Fa-f]{32}">(s)) return m.to_view();
+    return std::nullopt;
+}
+
+/* The first word of the message: the sender's nick. */
+constexpr std::optional<std::string_view> find_nick(std::string_view s) noexcept
+{
+    if (auto m = ctre::search<"^[^ ]+">(s)) return m.to_view();
+    return std::nullopt;
+}
+
+/* A CRC32 in a filename: exactly 8 hex digits, not part of a longer word. */
+constexpr std::optional<std::string_view> find_crc32(std::string_view s) noexcept
+{
+    if (auto m = ctre::search<"(?:[^0-9A-Za-z]|^)([0-9A-Fa-f]{8})(?:[^0-9A-Za-z]|$)">(s))
+        return m.get<1>().to_view();
+    return std::nullopt;
+}
+
+static_assert(find_crc32("Show - 01 [9607673E].mkv") == "9607673E");
+static_assert(find_crc32("DB9F1400_x.bin") == "DB9F1400");
+static_assert(!find_crc32("x_ABCDEF012.bin"));
+static_assert(find_nick("bot ** Transfer Completed") == "bot");
+
+std::optional<std::string> extract_crc32(std::string_view s)
+{
+    return find_crc32(s).transform([](std::string_view m) { return std::string(m); });
 }
 
 /* ------------------------------------------------------------------ */
 /* RAII wrappers                                                       */
 /* ------------------------------------------------------------------ */
-
-class regex {
-public:
-    static result<regex> compile(const char *pattern, int flags) noexcept
-    {
-        return wee::try_invoke([&]() -> result<regex> {
-            auto re = std::make_unique<regex_t>();
-            if (int code = regcomp(re.get(), pattern, flags); code != 0)
-                return wee::fail(std::error_code(code, regex_category()));
-            return regex(std::move(re));
-        });
-    }
-
-    /* First match in a NUL-terminated string. */
-    std::optional<std::string_view> search(wee::zstring s) const noexcept
-    {
-        if (!s.c_str()) return std::nullopt;
-        regmatch_t m;
-        if (regexec(re_.get(), s.c_str(), 1, &m, 0) != 0) return std::nullopt;
-        return std::string_view(s.c_str() + m.rm_so, static_cast<std::size_t>(m.rm_eo - m.rm_so));
-    }
-
-private:
-    struct regfree_deleter {
-        void operator()(regex_t *r) const noexcept
-        {
-            regfree(r);
-            delete r;
-        }
-    };
-    explicit regex(std::unique_ptr<regex_t> re) noexcept : re_(re.release()) {}
-    std::unique_ptr<regex_t, regfree_deleter> re_;
-};
 
 class unique_fd {
 public:
@@ -213,11 +199,6 @@ constexpr bool iequals(std::string_view a, std::string_view b) noexcept
     return std::ranges::equal(a, b, {}, ascii_lower, ascii_lower);
 }
 
-constexpr bool is_alnum(char c) noexcept
-{
-    return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
-}
-
 std::string compare_checksums(std::string_view what, std::string_view computed,
                               std::string_view expected, bool &mismatch)
 {
@@ -274,12 +255,8 @@ public:
     result<void> on_xfer_ended(const wee::signal_event &ev);
 
 private:
-    state(regex md5, regex nick, regex crc32)
-        : re_md5_(std::move(md5)), re_nick_(std::move(nick)), re_crc32_(std::move(crc32))
-    {
-    }
+    state() = default;
 
-    std::optional<std::string> extract_crc32(wee::zstring s) const;
     result<void> on_md5_recv(std::string_view nick, std::string_view md5);
     result<void> on_timeout(std::string lfn);
     result<void> start_hash(std::optional<std::string> md5, std::string lfn, std::string fn);
@@ -289,9 +266,6 @@ private:
 
     static constexpr std::string_view transfer_completed = "Transfer Completed";
 
-    regex re_md5_;
-    regex re_nick_;
-    regex re_crc32_;
     std::boyer_moore_searcher<std::string_view::const_iterator> searcher_{
         transfer_completed.begin(), transfer_completed.end()};
     std::vector<unsigned char> buf_ = std::vector<unsigned char>(read_chunk_size);
@@ -305,17 +279,7 @@ private:
 
 result<std::unique_ptr<state>> state::create() noexcept
 {
-    auto md5   = regex::compile("[0-9A-F]{32}", REG_ICASE | REG_EXTENDED);
-    auto nick  = regex::compile("^[^ ]+", REG_EXTENDED);
-    auto crc32 = regex::compile("([^0-9A-Z]|^)[0-9A-F]{8}([^0-9A-Z]|$)", REG_ICASE | REG_EXTENDED);
-    for (auto *r : {&md5, &nick, &crc32})
-        if (!*r) {
-            wee::log_error("Error compiling regex: {}", r->error().message());
-            return wee::fail(r->error());
-        }
-    return wee::try_invoke([&] {
-        return std::unique_ptr<state>(new state(std::move(*md5), std::move(*nick), std::move(*crc32)));
-    });
+    return wee::try_invoke([] { return std::unique_ptr<state>(new state()); });
 }
 
 /*
@@ -335,24 +299,15 @@ result<void> state::start() noexcept
         .transform([this](wee::hook h) { xfer_ended_hook_ = std::move(h); });
 }
 
-std::optional<std::string> state::extract_crc32(wee::zstring s) const
-{
-    return re_crc32_.search(s).transform([](std::string_view m) {
-        if (!m.empty() && !is_alnum(m.front())) m.remove_prefix(1);
-        return std::string(m.substr(0, 2 * gcry_md_get_algo_dlen(GCRY_MD_CRC32)));
-    });
-}
-
 result<void> state::on_print(const wee::print_event &ev)
 {
     const auto msg = ev.message;
-    if (msg.empty() || std::search(msg.begin(), msg.end(), searcher_) == msg.end()) return {};
+    if (std::search(msg.begin(), msg.end(), searcher_) == msg.end()) return {};
 
-    /* ev.message came from a C string, so it is NUL-terminated. */
-    auto nick = re_nick_.search(msg.data());
-    auto md5  = re_md5_.search(msg.data());
+    auto nick = find_nick(msg);
+    auto md5  = find_md5(msg);
     if (!nick || !md5) return {};
-    return on_md5_recv(*nick, md5->substr(0, 32));
+    return on_md5_recv(*nick, *md5);
 }
 
 result<void> state::on_md5_recv(std::string_view nick, std::string_view md5)
@@ -402,7 +357,7 @@ result<void> state::on_xfer_ended(const wee::signal_event &ev)
         return wee::fail(wee::errc::field_missing);
     }
 
-    auto crc = extract_crc32(fn.data());
+    auto crc = extract_crc32(fn);
     if (!crc) return {};
 
     if (auto p = pending_.find(lfn); p != pending_.end()) {
