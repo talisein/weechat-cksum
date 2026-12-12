@@ -12,13 +12,17 @@ cksum.o : cksum.c
 cksum.so : cksum.o
 	gcc -std=c11 -shared -fPIC -O3 -fvisibility=hidden -o cksum.so cksum.o
 
+PLUGINDIR ?= $(HOME)/.local/share/weechat/plugins
+
 install : installc
 
 installc : cksum.so
-	cp cksum.so ~/.weechat/plugins/cksum.so
+	mkdir -p $(PLUGINDIR)
+	cp cksum.so $(PLUGINDIR)/cksum.so
 
 installcc : cksumpp.so
-	cp cksumpp.so ~/.weechat/plugins/cksumpp.so
+	mkdir -p $(PLUGINDIR)
+	cp cksumpp.so $(PLUGINDIR)/cksumpp.so
 
 clean :
 	rm cksum.so cksum.o cksumpp.so cksumpp.o

@@ -810,6 +810,7 @@ cksum_cb_process_message(const void           *cbpointer  __attribute__((unused)
                          void                 *cbdata     __attribute__((unused)),
                          struct t_gui_buffer  *buffer     __attribute__((unused)),
                          time_t                date       __attribute__((unused)),
+                         int                   date_usec  __attribute__((unused)),
                          int                   tags_count __attribute__((unused)),
                          const char          **tags       __attribute__((unused)),
                          int                   displayed  __attribute__((unused)),
